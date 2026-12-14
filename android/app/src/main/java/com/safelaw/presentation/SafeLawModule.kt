@@ -10,20 +10,18 @@ import com.safelaw.domain.ChatTurn
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.module.annotations.ReactModule
 import com.safelaw.domain.AskLegalQuestionUseCase
-import com.safelaw.domain.state.GenerationStateManager
 import com.safelaw.domain.state.GenerationStage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.CancellationException
 
 @ReactModule(name = SafeLawModule.NAME)
 class SafeLawModule (
     reactContext: ReactApplicationContext,
     private val askLegalQuestionUseCase : AskLegalQuestionUseCase,
-    private val generationStateManager: GenerationStateManager,
 ) : ReactContextBaseJavaModule(reactContext){
 
     private val askingJob = SupervisorJob()
@@ -32,23 +30,13 @@ class SafeLawModule (
         askingJob + Dispatchers.Default,
     )
 
-    override fun initialize() {
-        super.initialize()
-        askingScope.launch {
-            generationStateManager.currentStage.collect { stage ->
-                if (stage != null) {
-                    emitGenerationStage(stage)
-                }
-            }
-        }
-    }
-
-    private fun emitGenerationStage(stage: GenerationStage) {
+    private fun emitGenerationStage(requestId: String, stage: GenerationStage) {
         if (!reactApplicationContext.hasActiveReactInstance()) {
             return
         }
 
         val payload = Arguments.createMap().apply {
+            putString("requestId", requestId)
             putString("stage", stage.name)
         }
         reactApplicationContext
@@ -81,12 +69,7 @@ class SafeLawModule (
         history: ReadableArray,
         promise: Promise,
     ) {
-        val turns = (0 until history.size()).mapNotNull { index ->
-            val item = history.getMap(index) ?: return@mapNotNull null
-            val q = item.getString("question").orEmpty().trim()
-            val a = item.getString("answer").orEmpty().trim()
-            if (q.isEmpty() || a.isEmpty()) null else ChatTurn(q, a)
-        }
+        val turns = parseHistory(history)
         askingScope.launch {
             try {
                 val answer = askLegalQuestionUseCase.ask(question, history = turns)
@@ -118,13 +101,47 @@ class SafeLawModule (
         requestId: String,
         promise: Promise,
     ) {
+        launchStreamingRequest(question, emptyList(), requestId, promise)
+    }
+
+    @ReactMethod
+    fun askStreamingWithHistory(
+        question: String,
+        history: ReadableArray,
+        requestId: String,
+        promise: Promise,
+    ) {
+        launchStreamingRequest(question, parseHistory(history), requestId, promise)
+    }
+
+    private fun parseHistory(history: ReadableArray): List<ChatTurn> =
+        (0 until history.size()).mapNotNull { index ->
+            val item = history.getMap(index) ?: return@mapNotNull null
+            val question = item.getString("question").orEmpty().trim()
+            val answer = item.getString("answer").orEmpty().trim()
+            if (question.isEmpty() || answer.isEmpty()) null else ChatTurn(question, answer)
+        }
+
+    private fun launchStreamingRequest(
+        question: String,
+        history: List<ChatTurn>,
+        requestId: String,
+        promise: Promise,
+    ) {
         askingScope.launch {
             try {
-                val answer = askLegalQuestionUseCase.ask(question) { token ->
-                    emitToken(requestId, token)
-                }
+                val answer = askLegalQuestionUseCase.ask(
+                    question = question,
+                    history = history,
+                    onStage = { emitGenerationStage(requestId, it) },
+                    onToken = { emitToken(requestId, it) },
+                )
+                emitGenerationStage(requestId, GenerationStage.COMPLETED)
                 promise.resolve(answer)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Throwable) {
+                emitGenerationStage(requestId, GenerationStage.FAILED)
                 promise.reject("E_INFERENCE", error.message, error)
             }
         }

@@ -29,10 +29,17 @@ interface ChatTurnPayload {
 
 interface SafeLawNativeModule extends NativeModule {
   ask(question: string): Promise<string>;
+  askStreamingWithHistory?(
+    question: string,
+    history: ChatTurnPayload[],
+    requestId: string,
+  ): Promise<string>;
   askWithHistory?(question: string, history: ChatTurnPayload[]): Promise<string>;
 }
 
 // 이어지는 질문의 맥락용으로 AI에 함께 넘길 최근 대화 수와 길이
+let nextRequestId = 0;
+
 const MAX_HISTORY_TURNS = 3;
 const MAX_HISTORY_ANSWER_CHARS = 200;
 
@@ -59,6 +66,8 @@ const safeLawModule = NativeModules.SafeLawModule as
   | undefined;
 
 type GenerationStage =
+  | 'CLASSIFYING_QUESTION'
+  | 'PREPARING_PRECEDENTS'
   | 'EMBEDDING_QUESTION'
   | 'SEARCHING_PRECEDENTS'
   | 'GENERATING_ANSWER'
@@ -67,7 +76,9 @@ type GenerationStage =
   | 'FAILED';
 
 const STAGE_LABELS: Record<GenerationStage, string> = {
-  EMBEDDING_QUESTION: '질문을 분석하고 있습니다...',
+  CLASSIFYING_QUESTION: '질문을 분류하고 있습니다...',
+  PREPARING_PRECEDENTS: '판례를 준비하고 있습니다...',
+  EMBEDDING_QUESTION: '질문을 임베딩하고 있습니다...',
   SEARCHING_PRECEDENTS: '관련 판례를 검색하고 있습니다...',
   GENERATING_ANSWER: '답변을 생성하고 있습니다...',
   POST_PROCESSING: '답변을 정리하고 있습니다...',
@@ -102,7 +113,7 @@ export function ChatScreen({ navigation, route }: Props) {
   const [streamingText, setStreamingText] = useState('');
 
   const flatListRef = useRef<FlatList>(null);
-  const isGeneratingRef = useRef(false);
+  const activeRequestId = useRef<string | null>(null);
   const streamingTextRef = useRef('');
 
   useEffect(() => {
@@ -125,36 +136,21 @@ export function ChatScreen({ navigation, route }: Props) {
 
     const stageSubscription = eventEmitter.addListener(
       'SafeLawGenerationStage',
-      (payload: unknown) => {
-        if (!isGeneratingRef.current) return;
-
-        const nextStage = (
-          typeof payload === 'string'
-            ? payload
-            : (payload as { stage?: string; status?: string })?.stage ??
-              (payload as { stage?: string; status?: string })?.status
-        ) as GenerationStage | undefined;
-
-        if (nextStage) {
-          setGenerationStage(nextStage);
+      (event: { requestId: string; stage: GenerationStage }) => {
+        if (
+          activeRequestId.current === event.requestId &&
+          Object.prototype.hasOwnProperty.call(STAGE_LABELS, event.stage)
+        ) {
+          setGenerationStage(event.stage);
         }
       }
     );
 
     const tokenSubscription = eventEmitter.addListener(
       'SafeLawToken',
-      (payload: unknown) => {
-        if (!isGeneratingRef.current) return;
-
-        const token =
-          typeof payload === 'string'
-            ? payload
-            : (payload as { token?: string; text?: string })?.token ??
-              (payload as { token?: string; text?: string })?.text ??
-              '';
-
-        if (token) {
-          streamingTextRef.current += token;
+      (event: { requestId: string; token: string }) => {
+        if (activeRequestId.current === event.requestId && event.token) {
+          streamingTextRef.current += event.token;
           setStreamingText(streamingTextRef.current);
         }
       }
@@ -174,7 +170,10 @@ export function ChatScreen({ navigation, route }: Props) {
   };
 
   const handleSend = async () => {
-    if (!input.trim() || isLoading) return;
+    if (!input.trim() || activeRequestId.current !== null) return;
+
+    const requestId = String(++nextRequestId);
+    activeRequestId.current = requestId;
 
     const userText = input.trim();
     setInput('');
@@ -187,16 +186,14 @@ export function ChatScreen({ navigation, route }: Props) {
     };
 
     setMessages((prev) => [...prev, userMsg]);
-    await saveChatMessage(sessionId, userMsg);
-
     // 스트리밍 및 진행 상태 초기화
-    isGeneratingRef.current = true;
     streamingTextRef.current = '';
     setStreamingText('');
-    setGenerationStage('EMBEDDING_QUESTION');
+    setGenerationStage(null);
     setIsLoading(true);
 
     try {
+      await saveChatMessage(sessionId, userMsg);
       if (!safeLawModule) {
         throw new Error('SafeLawModule이 네이티브 앱에 등록되지 않았습니다.');
       }
@@ -241,9 +238,11 @@ export function ChatScreen({ navigation, route }: Props) {
       // 같은 대화방의 최근 대화를 함께 넘겨 이어지는 질문을 이해하게 한다
       const recentTurns = buildRecentTurns(messages);
       const answer =
-        safeLawModule.askWithHistory && recentTurns.length > 0
-          ? await safeLawModule.askWithHistory(userText, recentTurns)
-          : await safeLawModule.ask(userText);
+        safeLawModule.askStreamingWithHistory
+          ? await safeLawModule.askStreamingWithHistory(userText, recentTurns, requestId)
+          : safeLawModule.askWithHistory && recentTurns.length > 0
+            ? await safeLawModule.askWithHistory(userText, recentTurns)
+            : await safeLawModule.ask(userText);
       const finalText =
         answer?.trim() ||
         streamingTextRef.current.trim() ||
@@ -288,7 +287,7 @@ export function ChatScreen({ navigation, route }: Props) {
       setMessages((prev) => [...prev, errorMsg]);
       await saveChatMessage(sessionId, errorMsg);
     } finally {
-      isGeneratingRef.current = false;
+      activeRequestId.current = null;
       streamingTextRef.current = '';
       setStreamingText('');
       setGenerationStage(null);

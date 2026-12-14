@@ -10,6 +10,7 @@ import com.safelaw.data.db.network.LawCaseResponse
 import com.safelaw.data.db.network.RetrofitClient
 import com.safelaw.data.db.network.SafeLawApiService
 import com.safelaw.domain.repository.DbRepository
+import com.safelaw.domain.state.GenerationStage
 import com.safelaw.domain.GroundingData
 import com.safelaw.domain.LegalSearchHit
 import com.safelaw.domain.PrecedentReference
@@ -116,9 +117,13 @@ class LegalSearchRepository(
      * 🔍 질문을 임베딩한 뒤 판례 ID와 HNSW 거리를 가까운 순서로 반환합니다.
      * 이전 질문과 충분히 비슷하면 임베딩·검색 없이 이전 결과를 재사용합니다.
      */
-    override suspend fun vectorSearch(question: String): List<LegalSearchHit> = withContext(Dispatchers.Default) {
+    override suspend fun vectorSearch(
+        question: String,
+        onStage: (GenerationStage) -> Unit,
+    ): List<LegalSearchHit> = withContext(Dispatchers.Default) {
         // 검색 도중 다른 질문의 판례 조회가 끝나 DB를 닫지 않도록 잠급니다.
         dbMutex.withLock {
+            onStage(GenerationStage.PREPARING_PRECEDENTS)
             prepare()
 
             searchResultCache.findSimilarQuestion(question)?.let { hit ->
@@ -127,11 +132,14 @@ class LegalSearchRepository(
                     " [캐시 O] 비슷한 이전 질문 재사용 (자카드 ${"%.2f".format(hit.similarity)}) " +
                         "\"$question\" ≈ \"${hit.cachedQuestion}\" -> 검색 결과: ${hit.searchHits}"
                 )
+                onStage(GenerationStage.SEARCHING_PRECEDENTS)
                 return@withContext hit.searchHits
             }
 
             report(CACHE_TAG, " [캐시 X] ONNX 모델로 새로 임베딩 계산 중 -> \"$question\"")
+            onStage(GenerationStage.EMBEDDING_QUESTION)
             val queryEmbedding = embedWithTemporaryModel(question)
+            onStage(GenerationStage.SEARCHING_PRECEDENTS)
 
             // HNSW는 근사 검색이라 5개만 찾으면 진짜 상위 판례를 놓칩니다.
             // 후보를 넉넉히 찾은 뒤 가까운 순으로 SEARCH_LIMIT개만 씁니다. (결과는 거리 오름차순)
